@@ -35,10 +35,13 @@ async function accessKey(kid) {
   return accessKeys.keys.get(kid) || null;
 }
 
-// Access の署名を確かめる。ACCESS_AUD（Pages の環境変数、カンマ区切り）があれば、そのアプリ宛てかも確かめる
+// Access の署名と宛先を確かめる。ACCESS_AUD（Pages の環境変数、カンマ区切り）にこのサイトの
+// Access アプリの AUD を入れる。無いときは Access では通さず、合言葉に戻る
+// （同じチームの別アプリ宛てのトークンで入られないように）。
 async function accessOk(request, env) {
   const jwt = request.headers.get('Cf-Access-Jwt-Assertion');
-  if (!jwt) return false;
+  const want = String(env.ACCESS_AUD || '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (!jwt || !want.length) return false;
   try {
     const [h, p, sig] = jwt.split('.');
     const head = JSON.parse(new TextDecoder().decode(b64urlBytes(h)));
@@ -49,12 +52,8 @@ async function accessOk(request, env) {
     if (!(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlBytes(sig), enc.encode(h + '.' + p)))) return false;
     const now = Math.floor(Date.now() / 1000);
     if (body.iss !== ACCESS_TEAM || !(body.exp > now) || (body.nbf && body.nbf > now + 60)) return false;
-    const want = String(env.ACCESS_AUD || '').split(',').map((x) => x.trim()).filter(Boolean);
-    if (want.length) {
-      const aud = Array.isArray(body.aud) ? body.aud : [body.aud];
-      if (!aud.some((a) => want.includes(a))) return false;
-    }
-    return true;
+    const aud = Array.isArray(body.aud) ? body.aud : [body.aud];
+    return aud.some((a) => want.includes(a));
   } catch (e) {
     return false;
   }
