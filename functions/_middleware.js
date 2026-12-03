@@ -6,7 +6,59 @@
 //      スマホのホーム画面に入れたアプリは、Basic 認証の入力を覚えないので、毎回聞かれる。こちらなら一度で済む。
 //   2. Authorization: Basic（ユーザー名は何でもよい）。確認用の道具（publish check）や curl 用。
 // Cookie は「期限.HMAC-SHA256(期限, 合言葉)」。合言葉を変えると、前の Cookie は全部使えなくなる。
+//
+// 2026-12-03 追加: Cloudflare Access（メールでのログイン）を前に置いた。Access を通った要求には
+// Cloudflare が署名した Cf-Access-Jwt-Assertion が付くので、それを確かめられたら合言葉なしで通す。
+// 合言葉の仕組みは、Access が外れたときの予備として残す（Access の後ろでは表示されない）。
 const enc = new TextEncoder();
+const ACCESS_TEAM = 'https://black-cell-fd26.cloudflareaccess.com';
+let accessKeys = null;   // { at, keys: Map(kid -> CryptoKey) }
+
+function b64urlBytes(s) {
+  s = s.replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+}
+
+async function accessKey(kid) {
+  const fresh = accessKeys && Date.now() - accessKeys.at < 3600e3;
+  if (!fresh || !accessKeys.keys.has(kid)) {
+    const res = await fetch(ACCESS_TEAM + '/cdn-cgi/access/certs');
+    if (!res.ok) return null;
+    const keys = new Map();
+    for (const jwk of (await res.json()).keys || []) {
+      if (jwk.kty !== 'RSA') continue;
+      keys.set(jwk.kid, await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['verify']));
+    }
+    accessKeys = { at: Date.now(), keys };
+  }
+  return accessKeys.keys.get(kid) || null;
+}
+
+// Access の署名を確かめる。ACCESS_AUD（Pages の環境変数、カンマ区切り）があれば、そのアプリ宛てかも確かめる
+async function accessOk(request, env) {
+  const jwt = request.headers.get('Cf-Access-Jwt-Assertion');
+  if (!jwt) return false;
+  try {
+    const [h, p, sig] = jwt.split('.');
+    const head = JSON.parse(new TextDecoder().decode(b64urlBytes(h)));
+    const body = JSON.parse(new TextDecoder().decode(b64urlBytes(p)));
+    if (head.alg !== 'RS256') return false;
+    const key = await accessKey(head.kid);
+    if (!key) return false;
+    if (!(await crypto.subtle.verify('RSASSA-PKCS1-v1_5', key, b64urlBytes(sig), enc.encode(h + '.' + p)))) return false;
+    const now = Math.floor(Date.now() / 1000);
+    if (body.iss !== ACCESS_TEAM || !(body.exp > now) || (body.nbf && body.nbf > now + 60)) return false;
+    const want = String(env.ACCESS_AUD || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (want.length) {
+      const aud = Array.isArray(body.aud) ? body.aud : [body.aud];
+      if (!aud.some((a) => want.includes(a))) return false;
+    }
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
 const COOKIE = 'sn_auth';
 const LIFETIME = 180 * 86400;        // 秒
 const REFRESH_BELOW = 90 * 86400;    // 残りがこれより短くなったら、画面を開いたときに延ばす
@@ -108,7 +160,20 @@ function redirect(location, extra = {}) {
   return new Response(null, { status: 303, headers: { Location: location, 'Cache-Control': 'no-store', ...extra } });
 }
 
+function withHeaders(res) {
+  const out = new Response(res.body, res);
+  for (const [k, v] of Object.entries(SECURITY_HEADERS)) out.headers.set(k, v);
+  out.headers.set('Cache-Control', 'private, no-cache');
+  return out;
+}
+
 export async function onRequest({ request, env, next }) {
+  // Access でログイン済み（またはサーバー用の鍵）なら、合言葉は聞かない
+  if (await accessOk(request, env)) {
+    const path = new URL(request.url).pathname;
+    if (path === '/login' || path === '/logout') return redirect('/');
+    return withHeaders(await next());
+  }
   const pass = env.SITE_PASSWORD;
   if (!pass) {
     return new Response('Not configured', { status: 503, headers: { 'Cache-Control': 'no-store' } });
